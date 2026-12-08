@@ -1,0 +1,9 @@
+# Retail Alternative Data & KPI Tracker
+# Python 3.10+
+pandas>=2.0
+numpy>=1.24
+requests>=2.31
+pyarrow>=14.0
+# pytrends is archived (last release 4.9.2, April 2023) and often returns HTTP 429.
+# It is kept for the step 2 collector, which will fall back gracefully when it fails.
+pytrends>=4.9.2

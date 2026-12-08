@@ -1,0 +1,67 @@
+name: Daily alt-data ingest
+
+# 11:00 UTC = 6:00 AM Eastern Standard Time (7:00 AM during daylight saving time).
+# GitHub cron runs in UTC and may start a few minutes late at busy times.
+on:
+  schedule:
+    - cron: "0 11 * * *"
+  workflow_dispatch: {}   # adds a "Run workflow" button in the Actions tab
+
+permissions:
+  contents: write         # needed to commit the refreshed data files
+
+concurrency:
+  group: daily-ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Refresh SEC fundamentals (Mondays and manual runs; filings change rarely)
+        env:
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          if [ "$(date -u +%u)" = "1" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -z "$SEC_USER_AGENT" ]; then
+              echo "::warning::SEC_USER_AGENT secret not set; skipping SEC refresh."
+            else
+              python src/sec_edgar_fetcher.py
+            fi
+          else
+            echo "Not Monday; keeping existing SEC data."
+          fi
+
+      - name: Collect alt-data (search + pricing)
+        run: python src/alt_data_collector.py
+
+      - name: Rebuild Arrow feed
+        run: python src/build_arrow_feed.py
+
+      - name: Commit refreshed data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in data/historical_sec_kpis.csv data/alt_data_signals.csv data/dashboard_feed.arrow \
+                   data/collector_status.json data/pricing_snapshots.csv; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No data changes."
+          else
+            git commit -m "data: daily ingest $(date -u +%Y-%m-%d)"
+            git push
+          fi

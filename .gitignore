@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+# Raw SEC JSON cache (large, re-downloadable)
+data/raw/

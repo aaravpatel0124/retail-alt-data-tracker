@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retail Alt-Data &amp; KPI Tracker | ANF · LULU · AEO</title>
+<style>
+    :root {
+        --bg: #07090c;
+        --panel: #0d1117;
+        --bar: #11161d;
+        --border: #1f2937;
+        --text: #e6edf3;
+        --muted: #8b98a5;
+        --amber: #ffb000;
+        --up: #00d26a;
+        --down: #ff4d4d;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+        font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    body { display: flex; flex-direction: column; }
+
+    header { display: flex; align-items: center; gap: 14px; padding: 8px 16px; background: var(--bar);
+        border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; }
+    .fn { background: var(--amber); color: #000; font-weight: 700; padding: 2px 8px; letter-spacing: .06em; }
+    h1 { font-size: 13px; margin: 0; letter-spacing: .12em; text-transform: uppercase; color: var(--amber); }
+    .sub { color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+    .spacer { flex: 1; }
+    .badge { border: 1px solid var(--border); padding: 3px 8px; font-size: 11px; color: var(--muted); }
+    .badge.warn { border-color: var(--amber); color: var(--amber); }
+    .badge.ok { border-color: var(--up); color: var(--up); }
+    header a { color: var(--muted); text-decoration: none; border-bottom: 1px dotted var(--muted); }
+
+    .kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--border);
+        border-bottom: 1px solid var(--border); }
+    .kpi { background: var(--panel); padding: 8px 14px; display: grid; grid-template-columns: auto repeat(4, minmax(0, 1fr));
+        gap: 4px 14px; align-items: baseline; }
+    .kpi .tk { font-size: 15px; font-weight: 700; color: var(--amber); grid-row: span 2; align-self: center; }
+    .kpi .k { font-size: 9px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+    .kpi .v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .pos { color: var(--up); } .neg { color: var(--down); }
+
+    main { flex: 1; min-height: 0; position: relative; }
+    perspective-workspace { position: absolute; inset: 0; }
+    #loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+        color: var(--muted); letter-spacing: .1em; text-transform: uppercase; }
+    #loading.error { color: var(--down); text-transform: none; letter-spacing: 0; padding: 40px; text-align: center; line-height: 1.6; }
+
+    footer { padding: 5px 16px; border-top: 1px solid var(--border); background: var(--bar); color: var(--muted);
+        font-size: 10px; display: flex; gap: 16px; flex-wrap: wrap; }
+    @media (max-width: 1000px) { .kpis { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+    <span class="fn">ALTD</span>
+    <h1>Retail Alt-Data &amp; KPI Tracker</h1>
+    <span class="sub">Specialty Apparel · ANF / LULU / AEO</span>
+    <span class="spacer"></span>
+    <span class="badge" id="asof">Loading…</span>
+    <span class="badge" id="mix">—</span>
+    <span class="badge" id="run">—</span>
+    <a href="README.md" target="_blank" rel="noopener">Methodology</a>
+</header>
+
+<section class="kpis" id="kpis"></section>
+
+<main>
+    <div id="loading">Loading Perspective engine and data feed…</div>
+    <perspective-workspace id="workspace"></perspective-workspace>
+</main>
+
+<footer>
+    <span>Search: Google Trends weekly interest, brand terms, US. Promotions: catalog snapshots (% on markdown, discount depth).</span>
+    <span>Fundamentals: SEC EDGAR XBRL. "asof_" = last quarter filed by that week (no look-ahead); "qtr_" = that quarter's reported outcome.</span>
+    <span id="synthetic-note"></span>
+</footer>
+
+<script type="module">
+// Perspective is loaded from jsDelivr, pinned to one version. Add ?cdn=<base url> to load
+// a mirror with the same folder layout (used for offline testing).
+const PSP_VERSION = "3.8.0";
+const params = new URLSearchParams(location.search);
+const CDN = (params.get("cdn") || "https://cdn.jsdelivr.net/npm").replace(/\/$/, "");
+const pkg = name => `${CDN}/@finos/${name}@${PSP_VERSION}`;
+
+function addCss(href) {
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.crossOrigin = "anonymous";
+    link.href = href;
+    document.head.appendChild(link);
+}
+addCss(`${pkg("perspective-viewer")}/dist/css/pro-dark.css`);
+addCss(`${pkg("perspective-workspace")}/dist/css/pro-dark.css`);
+
+const loading = document.getElementById("loading");
+const fmtPct = (v, d = 1) => v == null || Number.isNaN(v) ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(d)}%`;
+const fmtPts = (v, d = 1) => v == null || Number.isNaN(v) ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(d)} pts`;
+const signCls = (v, invert = false) => v == null ? "" : ((v >= 0) !== invert ? "pos" : "neg");
+
+// Shared column formatting. For markdown columns a rise is bad, so the colors are flipped.
+const GOOD_UP = { number_bg_mode: "gradient", bg_gradient: 15, pos_bg_color: "#0f5132", neg_bg_color: "#6b1d1d" };
+const GOOD_DOWN = { number_bg_mode: "gradient", bg_gradient: 8, pos_bg_color: "#6b1d1d", neg_bg_color: "#0f5132" };
+
+const LAYOUT = {
+    sizes: [1],
+    detail: {
+        main: {
+            type: "split-area",
+            orientation: "vertical",
+            sizes: [0.56, 0.44],
+            children: [
+                {
+                    type: "split-area",
+                    orientation: "horizontal",
+                    sizes: [0.5, 0.5],
+                    children: [
+                        { type: "tab-area", widgets: ["discount_vs_gm", "markdown_gm_scatter"], currentIndex: 0 },
+                        { type: "tab-area", widgets: ["search_momentum"], currentIndex: 0 }
+                    ]
+                },
+                { type: "tab-area", widgets: ["screener"], currentIndex: 0 }
+            ]
+        }
+    },
+    viewers: {
+        discount_vs_gm: {
+            table: "feed",
+            title: "Cross-Peer Discounting vs. Gross Margin (by fiscal quarter)",
+            theme: "Pro Dark",
+            plugin: "Y Bar",
+            group_by: ["fiscal_period", "ticker"],
+            columns: ["pct_on_markdown", "qtr_gross_margin_pct"],
+            aggregates: { pct_on_markdown: "avg", qtr_gross_margin_pct: "avg" },
+            filter: [["quarter_reported", "==", true]]
+        },
+        markdown_gm_scatter: {
+            table: "feed",
+            title: "Markdown % vs. Gross Margin % (each dot = ticker-quarter)",
+            theme: "Pro Dark",
+            plugin: "X/Y Scatter",
+            group_by: ["fiscal_period", "ticker"],
+            group_by_depth: 2,
+            columns: ["pct_on_markdown", "qtr_gross_margin_pct", "ticker"],
+            aggregates: { pct_on_markdown: "avg", qtr_gross_margin_pct: "avg", ticker: "dominant" },
+            filter: [["quarter_reported", "==", true]]
+        },
+        search_momentum: {
+            table: "feed",
+            title: "Search Momentum: 4-Week Rolling YoY %",
+            theme: "Pro Dark",
+            plugin: "Y Line",
+            group_by: ["week_end"],
+            split_by: ["ticker"],
+            columns: ["search_4wk_yoy_pct"],
+            aggregates: { search_4wk_yoy_pct: "avg" },
+            filter: [["search_4wk_yoy_pct", "is not null", null]]
+        },
+        screener: {
+            table: "feed",
+            title: "Raw Signal & Fundamental Screener (latest week)",
+            theme: "Pro Dark",
+            plugin: "Datagrid",
+            filter: [["is_latest_week", "==", true]],
+            sort: [["search_vs_reported_gap_pts", "desc"]],
+            columns: [
+                "ticker", "week_end", "fiscal_period",
+                "search_interest", "search_wow_pct", "search_4wk_yoy_pct", "search_yoy_vs_peers_pts",
+                "pct_on_markdown", "markdown_wow_pts", "markdown_yoy_pts", "markdown_vs_peers_pts",
+                "avg_discount_depth_pct", "discount_depth_wow_pts", "sku_count_wow_pct",
+                "search_vs_reported_gap_pts", "markdown_pressure_pts",
+                "asof_fiscal_quarter", "asof_revenue_yoy_pct", "asof_gross_margin_pct", "asof_gross_margin_yoy_bps",
+                "data_source"
+            ],
+            columns_config: {
+                search_wow_pct: GOOD_UP,
+                search_4wk_yoy_pct: GOOD_UP,
+                search_yoy_vs_peers_pts: GOOD_UP,
+                search_vs_reported_gap_pts: GOOD_UP,
+                asof_revenue_yoy_pct: GOOD_UP,
+                asof_gross_margin_yoy_bps: { ...GOOD_UP, bg_gradient: 300 },
+                markdown_wow_pts: GOOD_DOWN,
+                markdown_yoy_pts: GOOD_DOWN,
+                markdown_vs_peers_pts: GOOD_DOWN,
+                markdown_pressure_pts: GOOD_DOWN,
+                discount_depth_wow_pts: { ...GOOD_DOWN, bg_gradient: 3 },
+                sku_count_wow_pct: { number_fg_mode: "color" }
+            }
+        }
+    }
+};
+
+async function renderHeader(table) {
+    const view = await table.view({
+        filter: [["is_latest_week", "==", true]],
+        columns: ["ticker", "week_end", "search_4wk_yoy_pct", "pct_on_markdown", "markdown_yoy_pts",
+                  "asof_gross_margin_pct", "asof_fiscal_quarter", "asof_fiscal_year"]
+    });
+    const rows = await view.to_json();
+    await view.delete();
+
+    const order = ["ANF", "LULU", "AEO"];
+    rows.sort((a, b) => order.indexOf(a.ticker) - order.indexOf(b.ticker));
+    document.getElementById("kpis").innerHTML = rows.map(r => `
+        <div class="kpi">
+            <span class="tk">${r.ticker}</span>
+            <span class="k">Search 4wk YoY</span><span class="k">On markdown</span>
+            <span class="k">Markdown YoY</span><span class="k">Last GM (${r.asof_fiscal_quarter} FY${r.asof_fiscal_year})</span>
+            <span class="v ${signCls(r.search_4wk_yoy_pct)}">${fmtPct(r.search_4wk_yoy_pct)}</span>
+            <span class="v">${r.pct_on_markdown == null ? "—" : r.pct_on_markdown.toFixed(1) + "%"}</span>
+            <span class="v ${signCls(r.markdown_yoy_pts, true)}">${fmtPts(r.markdown_yoy_pts)}</span>
+            <span class="v">${r.asof_gross_margin_pct == null ? "—" : r.asof_gross_margin_pct.toFixed(1) + "%"}</span>
+        </div>`).join("");
+
+    const latest = rows.length ? new Date(rows[0].week_end) : null;
+    document.getElementById("asof").textContent =
+        latest ? `DATA THROUGH WEEK ENDING ${latest.toISOString().slice(0, 10)}` : "NO DATA";
+
+    const mixView = await table.view({ group_by: ["data_source"], columns: ["ticker"], aggregates: { ticker: "count" } });
+    const mixCols = await mixView.to_columns();
+    await mixView.delete();
+    const counts = {};
+    (mixCols["__ROW_PATH__"] || []).forEach((p, i) => { if (p.length) counts[p[0]] = mixCols.ticker[i]; });
+    const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
+    const synth = (counts["synthetic_seed"] || 0) / total;
+    const live = (counts["live"] || 0) / total;
+    const mix = document.getElementById("mix");
+    mix.textContent = `LIVE ${Math.round(live * 100)}% · SYNTHETIC ${Math.round(synth * 100)}%`;
+    mix.className = "badge " + (synth > 0.5 ? "warn" : "ok");
+    document.getElementById("synthetic-note").textContent = synth > 0
+        ? `Rows tagged synthetic_seed are simulated demo data anchored to reported fundamentals, not observations.`
+        : "";
+}
+
+async function renderRunStatus() {
+    try {
+        const resp = await fetch("./data/collector_status.json", { cache: "no-store" });
+        if (!resp.ok) throw new Error();
+        const s = await resp.json();
+        const trends = (s.trends || "").startsWith("ok") ? "TRENDS OK" : "TRENDS DOWN";
+        document.getElementById("run").textContent = `LAST RUN ${String(s.run_at_utc).slice(0, 16).replace("T", " ")} UTC · ${trends}`;
+    } catch {
+        document.getElementById("run").textContent = "COLLECTOR NOT RUN YET";
+    }
+}
+
+async function main() {
+    const [{ default: perspective }] = await Promise.all([
+        import(`${pkg("perspective")}/dist/cdn/perspective.js`),
+        import(`${pkg("perspective-viewer")}/dist/cdn/perspective-viewer.js`),
+        import(`${pkg("perspective-viewer-datagrid")}/dist/cdn/perspective-viewer-datagrid.js`),
+        import(`${pkg("perspective-viewer-d3fc")}/dist/cdn/perspective-viewer-d3fc.js`),
+        import(`${pkg("perspective-workspace")}/dist/cdn/perspective-workspace.js`)
+    ]);
+
+    const resp = await fetch("./data/dashboard_feed.arrow", { cache: "no-store" });
+    if (!resp.ok) throw new Error(`Could not load data/dashboard_feed.arrow (HTTP ${resp.status}). Run src/build_arrow_feed.py.`);
+    const arrow = await resp.arrayBuffer();
+
+    const worker = await perspective.worker();
+    const table = worker.table(arrow);
+
+    const workspace = document.getElementById("workspace");
+    workspace.addTable("feed", table);
+    await workspace.restore(LAYOUT);
+    loading.remove();
+
+    await Promise.all([renderHeader(await table), renderRunStatus()]);
+    window.__dashboardReady = true;
+}
+
+main().catch(err => {
+    console.error(err);
+    loading.classList.add("error");
+    loading.textContent = `Dashboard failed to load: ${err.message}. If you opened index.html directly from disk, ` +
+        `serve the folder instead (python -m http.server) so the browser can fetch the data file.`;
+    window.__dashboardError = String(err);
+});
+</script>
+</body>
+</html>
