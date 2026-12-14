@@ -131,6 +131,11 @@ python -m http.server 8000             # then open http://localhost:8000
 `index.html` must be served over HTTP (not opened as a file) so the browser can fetch the
 Arrow feed. GitHub Pages does this automatically.
 
+**Inside FINOS Workspace (no GitHub needed).** The portfolio-analytics FastAPI backend has a
+`/retail_alt_data` widget that reads this folder's `index.html` and `data/dashboard_feed.arrow`
+on every request and embeds the feed in the page. Run the pipeline, refresh the widget, and the
+new data appears. Point it at a different folder with the `TRACKER_DIR` environment variable.
+
 **Automation.** `.github/workflows/daily_ingest.yml` runs daily at 11:00 UTC (6:00 AM EST),
 refreshes SEC data on Mondays, collects alt data, rebuilds the feed and commits it. Add a
 repository secret `SEC_USER_AGENT` with your name and email.

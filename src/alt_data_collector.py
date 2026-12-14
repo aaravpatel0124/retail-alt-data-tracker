@@ -127,7 +127,7 @@ def fetch_trends(timeframe: str, retries: int = 4) -> pd.DataFrame | None:
 
     # Weekly Trends rows are labelled by the Sunday that starts the week.
     df.index = pd.to_datetime(df.index)
-    if not (df.index.dayofweek == 6).all():
+    if not (df.index.day_of_week == 6).all():
         print("  Trends returned non-weekly data (timeframe too short?); skipping.")
         return None
     term_to_ticker = {v: k for k, v in TRENDS_TERMS.items()}
@@ -139,6 +139,7 @@ def fetch_trends(timeframe: str, retries: int = 4) -> pd.DataFrame | None:
 
 def stitch_search(signals: pd.DataFrame, fresh: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     """Rescale stored history onto the new Trends scale using overlapping weeks."""
+    fresh = fresh.assign(search_interest=fresh["search_interest"].astype(float))
     merged = signals.merge(fresh, on=["week_end", "ticker"], how="left", suffixes=("", "_new"))
     overlap = merged.dropna(subset=["search_interest", "search_interest_new"])
     overlap = overlap[overlap["search_interest"] > 0]
@@ -333,6 +334,10 @@ def load_signals() -> pd.DataFrame:
         sys.exit("ERROR: data/alt_data_signals.csv not found. Run src/seed_historical_data.py first.")
     df = pd.read_csv(SIGNALS_CSV)
     df["week_end"] = pd.to_datetime(df["week_end"]).dt.date
+    # Keep signal columns as floats: rescaling and averaging produce decimals, and
+    # pandas 3 refuses to write decimals into a whole-number column.
+    for col in ("search_interest", "pct_on_markdown", "avg_discount_depth_pct"):
+        df[col] = df[col].astype(float)
     for col in ("search_source", "pricing_source"):
         if col not in df.columns:
             df[col] = df["data_source"]
@@ -396,6 +401,7 @@ def finalize(signals: pd.DataFrame) -> pd.DataFrame:
             g.loc[missing, "search_source"] = "fallback_carry_forward"
         out.append(g)
     df = pd.concat(out, ignore_index=True)
+    df["pricing_source"] = df["pricing_source"].fillna("none")
     live = (df["search_source"] == "google_trends") | (df["pricing_source"] == "live")
     synthetic = (df["search_source"] == "synthetic_seed") & (df["pricing_source"] == "synthetic_seed")
     df["data_source"] = np.where(live, "live", np.where(synthetic, "synthetic_seed", "mixed_fallback"))

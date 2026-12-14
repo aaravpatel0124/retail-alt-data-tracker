@@ -82,18 +82,38 @@
 // a mirror with the same folder layout (used for offline testing).
 const PSP_VERSION = "3.8.0";
 const params = new URLSearchParams(location.search);
-const CDN = (params.get("cdn") || "https://cdn.jsdelivr.net/npm").replace(/\/$/, "");
+const CDN = (params.get("cdn") || window.__PSP_CDN || "https://cdn.jsdelivr.net/npm").replace(/\/$/, "");
+// When served as a FINOS Workspace widget, the backend embeds the feed in the page
+// (window.__EMBEDDED_FEED_B64), so nothing has to be fetched from the widget frame.
+const EMBEDDED = typeof window.__EMBEDDED_FEED_B64 === "string";
 const pkg = name => `${CDN}/@finos/${name}@${PSP_VERSION}`;
 
-function addCss(href) {
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.crossOrigin = "anonymous";
-    link.href = href;
-    document.head.appendChild(link);
+// Theme CSS is downloaded and inserted as an inline <style>. Some dashboard hosts (FINOS
+// Workspace included) block external stylesheets in widget frames while still allowing
+// scripts; without the theme, the charts cannot read their series colors and crash.
+async function addCss(href) {
+    try {
+        const resp = await fetch(href);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const style = document.createElement("style");
+        style.textContent = await resp.text();
+        document.head.appendChild(style);
+    } catch (err) {
+        console.warn(`Inline CSS load failed for ${href} (${err}); falling back to <link>.`);
+        await new Promise(resolve => {
+            const link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.crossOrigin = "anonymous";
+            link.href = href;
+            link.onload = link.onerror = resolve;
+            document.head.appendChild(link);
+        });
+    }
 }
-addCss(`${pkg("perspective-viewer")}/dist/css/pro-dark.css`);
-addCss(`${pkg("perspective-workspace")}/dist/css/pro-dark.css`);
+const themeReady = Promise.all([
+    addCss(`${pkg("perspective-viewer")}/dist/css/pro-dark.css`),
+    addCss(`${pkg("perspective-workspace")}/dist/css/pro-dark.css`)
+]);
 
 const loading = document.getElementById("loading");
 const fmtPct = (v, d = 1) => v == null || Number.isNaN(v) ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(d)}%`;
@@ -218,33 +238,87 @@ async function renderHeader(table) {
     document.getElementById("asof").textContent =
         latest ? `DATA THROUGH WEEK ENDING ${latest.toISOString().slice(0, 10)}` : "NO DATA";
 
-    const mixView = await table.view({ group_by: ["data_source"], columns: ["ticker"], aggregates: { ticker: "count" } });
-    const mixCols = await mixView.to_columns();
-    await mixView.delete();
-    const counts = {};
-    (mixCols["__ROW_PATH__"] || []).forEach((p, i) => { if (p.length) counts[p[0]] = mixCols.ticker[i]; });
-    const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
-    const synth = (counts["synthetic_seed"] || 0) / total;
-    const live = (counts["live"] || 0) / total;
+    // Live share per signal, so live search never hides synthetic pricing (or the reverse).
+    const share = async col => {
+        const v = await table.view({ group_by: [col], columns: ["ticker"], aggregates: { ticker: "count" } });
+        const cols = await v.to_columns();
+        await v.delete();
+        const counts = {};
+        (cols["__ROW_PATH__"] || []).forEach((p, i) => { if (p.length) counts[p[0]] = cols.ticker[i]; });
+        const total = Object.values(counts).reduce((a, b) => a + b, 0) || 1;
+        const live = (counts["google_trends"] || 0) + (counts["live"] || 0);
+        return { live: live / total, synthetic: (counts["synthetic_seed"] || 0) / total };
+    };
+    const [search, pricing] = await Promise.all([share("search_source"), share("pricing_source")]);
     const mix = document.getElementById("mix");
-    mix.textContent = `LIVE ${Math.round(live * 100)}% · SYNTHETIC ${Math.round(synth * 100)}%`;
-    mix.className = "badge " + (synth > 0.5 ? "warn" : "ok");
-    document.getElementById("synthetic-note").textContent = synth > 0
-        ? `Rows tagged synthetic_seed are simulated demo data anchored to reported fundamentals, not observations.`
+    mix.textContent = `SEARCH ${Math.round(search.live * 100)}% LIVE · PRICING ${Math.round(pricing.live * 100)}% LIVE`;
+    mix.className = "badge " + (search.live < 0.5 || pricing.live < 0.5 ? "warn" : "ok");
+    document.getElementById("synthetic-note").textContent = search.synthetic + pricing.synthetic > 0
+        ? "Rows tagged synthetic_seed are simulated demo data anchored to reported fundamentals, not observations."
         : "";
 }
 
 async function renderRunStatus() {
     try {
-        const resp = await fetch("./data/collector_status.json", { cache: "no-store" });
-        if (!resp.ok) throw new Error();
-        const s = await resp.json();
-        const trends = (s.trends || "").startsWith("ok") ? "TRENDS OK" : "TRENDS DOWN";
+        let s;
+        if (EMBEDDED) {
+            if (!window.__EMBEDDED_STATUS) throw new Error();
+            s = window.__EMBEDDED_STATUS;
+        } else {
+            const resp = await fetch("./data/collector_status.json", { cache: "no-store" });
+            if (!resp.ok) throw new Error();
+            s = await resp.json();
+        }
+        const t = s.trends || "";
+        const trends = t.startsWith("ok") ? "TRENDS OK" : t.startsWith("skipped") ? "TRENDS SKIPPED" : "TRENDS DOWN";
         document.getElementById("run").textContent = `LAST RUN ${String(s.run_at_utc).slice(0, 16).replace("T", " ")} UTC · ${trends}`;
     } catch {
         document.getElementById("run").textContent = "COLLECTOR NOT RUN YET";
     }
 }
+
+// Some dashboard hosts (including FINOS Workspace) load widgets in a sandboxed iframe with no
+// origin of its own. There, Perspective's Web Worker never starts and the page waits forever.
+// Detect that and run Perspective's engine on the page itself instead, the same way Perspective
+// does for file:// pages.
+function isOpaqueSandbox() {
+    try { window.localStorage.getItem("__probe__"); return false; } catch { return true; }
+}
+
+function inPageWorker(code) {
+    const toWorker = [], toPage = [];
+    const endpoint = (listeners, targets) => ({
+        addEventListener: (type, fn) => { if (type === "message") listeners.push(fn); },
+        removeEventListener: (type, fn) => { const i = listeners.indexOf(fn); if (i > -1) listeners.splice(i, 1); },
+        postMessage: (data, ports) => { for (const fn of targets) fn({ data, ports }); },
+        location: { href: "" }
+    });
+    Function("const self = arguments[0];" + code)(endpoint(toWorker, toPage));
+    return endpoint(toPage, toWorker);
+}
+
+async function startEngine(perspective) {
+    if (!isOpaqueSandbox()) return perspective.worker();
+    setStatus("Sandboxed frame: starting engine in-page…");
+    const resp = await fetch(`${pkg("perspective")}/dist/cdn/perspective-server.worker.js`);
+    if (!resp.ok) throw new Error(`Could not load the Perspective engine (HTTP ${resp.status}).`);
+    return perspective.worker(inPageWorker(await resp.text()));
+}
+
+function setStatus(text) {
+    if (loading.isConnected) loading.textContent = text;
+    else document.getElementById("asof").textContent = text;
+}
+
+function showError(err) {
+    console.error(err);
+    const msg = `Dashboard failed to load: ${err && err.message ? err.message : err}`;
+    window.__dashboardError = msg;
+    const box = loading.isConnected ? loading : document.querySelector("main").appendChild(loading);
+    box.classList.add("error");
+    box.textContent = msg;
+}
+window.addEventListener("unhandledrejection", e => { if (!window.__dashboardReady) showError(e.reason); });
 
 async function main() {
     const [{ default: perspective }] = await Promise.all([
@@ -255,29 +329,32 @@ async function main() {
         import(`${pkg("perspective-workspace")}/dist/cdn/perspective-workspace.js`)
     ]);
 
-    const resp = await fetch("./data/dashboard_feed.arrow", { cache: "no-store" });
-    if (!resp.ok) throw new Error(`Could not load data/dashboard_feed.arrow (HTTP ${resp.status}). Run src/build_arrow_feed.py.`);
-    const arrow = await resp.arrayBuffer();
+    let arrow;
+    if (EMBEDDED) {
+        arrow = Uint8Array.from(atob(window.__EMBEDDED_FEED_B64), ch => ch.charCodeAt(0)).buffer;
+    } else {
+        const resp = await fetch("./data/dashboard_feed.arrow", { cache: "no-store" });
+        if (!resp.ok) throw new Error(`Could not load data/dashboard_feed.arrow (HTTP ${resp.status}). Run src/build_arrow_feed.py.`);
+        arrow = await resp.arrayBuffer();
+    }
 
-    const worker = await perspective.worker();
+    const worker = await startEngine(perspective);
     const table = worker.table(arrow);
 
+    // Header first, so the KPI strip shows even if a chart has a problem.
+    await Promise.all([renderHeader(await table), renderRunStatus()]);
+
+    await themeReady;
     const workspace = document.getElementById("workspace");
     workspace.addTable("feed", table);
     await workspace.restore(LAYOUT);
     loading.remove();
-
-    await Promise.all([renderHeader(await table), renderRunStatus()]);
     window.__dashboardReady = true;
 }
 
-main().catch(err => {
-    console.error(err);
-    loading.classList.add("error");
-    loading.textContent = `Dashboard failed to load: ${err.message}. If you opened index.html directly from disk, ` +
-        `serve the folder instead (python -m http.server) so the browser can fetch the data file.`;
-    window.__dashboardError = String(err);
-});
+if (EMBEDDED) document.querySelector('header a[href="README.md"]')?.remove();
+
+main().catch(showError);
 </script>
 </body>
 </html>
