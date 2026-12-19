@@ -4,7 +4,11 @@
     "ANF": "no live snapshot",
     "LULU": "no live snapshot"
   },
-  "weeks_added": [],
-  "trends": "ok: 156 ticker-weeks, stitched on 156 overlapping ticker-weeks, scale factor 1.040",
-  "run_at_utc": "2026-12-18T16:34:29+00:00"
+  "weeks_added": [
+    "AEO 2026-12-19",
+    "ANF 2026-12-19",
+    "LULU 2026-12-19"
+  ],
+  "trends": "ok: 156 ticker-weeks, stitched on 156 overlapping ticker-weeks, scale factor 0.987",
+  "run_at_utc": "2026-12-19T15:39:54+00:00"
 }
